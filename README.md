@@ -1,0 +1,81 @@
+# Forza Horizon 6 on Apple silicon Macs: crash fixes for FX Steam Launcher
+
+**Status: not playable yet.** With these fixes, Forza Horizon 6 stops closing by itself, reaches the
+title screen and menus, signs in to Xbox and gets through the first world load. After that it shows a
+black screen. I'm sharing this so other people can start from here instead of from zero.
+
+Tested on one Mac only: MacBook Pro M3 Pro (18 GB), macOS 27.2, FX Steam Launcher 1.12.1,
+Proton 11.0-3 (ARM64) and D3DMetal from Game Porting Toolkit 4 beta 4.
+
+## What works
+
+| Problem | Cause | Fix here | Evidence |
+|---|---|---|---|
+| Game closes silently during the splash screens | Proton ARM64's DLLs are missing a function prologue that x86_64 Wine has | `fix_thunks.py` | Closed in every earlier try. In 3 runs with the final fix it never closed that way; the longest ran 32 minutes |
+| GPU page faults while loading, then loading never ends | D3DMetal's Metal 4 path | `D3DM_MTL4=0` | 4 GPU fault reports in one run with Metal 4, none in 2 runs without |
+| "Video Card Crash", FHC20 | FX reports a lost graphics card when a job takes over 30 seconds | `make_helper.py` (300 seconds) | Happened once at 30 s, not in the one run at 300 s |
+| Graphics helper killed: "Code Signature Invalid" | FX's helper isn't signed to run generated code, which GPTK 4 seems to need | `make_helper.py` | Has not happened since re-signing |
+| Black picture with sound at startup | Known FX issue with GPTK 4 beta 4 | `DMN_TEST_NPT_POOL=1` (FX's own setting) | Picture appeared |
+
+These are small numbers of runs, so treat the causes as likely, not proven.
+
+## What doesn't work
+
+- **Black, silent screen after the first world load.** Cause unknown. The game keeps running.
+- The title screen video is black. The music plays, and Enter works.
+- Memory is very tight on an 18 GB Mac. The first load takes 10 minutes or more.
+- The game shows warnings FH401 (memory) and FH302 (driver version). "Ignore Warning" gets past them.
+
+## How to use it
+
+You need your own copy of the game, FX 1.12.1, and Game Porting Toolkit 4 from
+[Apple](https://developer.apple.com/games/game-porting-toolkit/). None of those are included here.
+
+One-time setup:
+
+1. Copy `D3DMetal.framework` from Apple's download to `~/GPTK4/`.
+2. Tell FX where it is. In FX 1.12.1 the folder picker wouldn't let me select it, so set it in Terminal:
+   ```sh
+   defaults write es.fxgam.steamac gptkFramework "$HOME/GPTK4/D3DMetal.framework"
+   defaults write es.fxgam.steamac gptk -bool true
+   ```
+3. Make the patched helper: `python3 make_helper.py ~/GPTK4/fx-helper-1.12.1-300s`
+4. In FX's settings, turn on SSH under Advanced.
+
+Every time:
+
+1. Quit FX, then open `play_forza.command`.
+2. When Steam appears, run `./install_fix.sh`. FX rebuilds its files whenever Steam starts, which removes the fix.
+3. Press Play. At the black title screen, press Enter.
+
+To undo everything: quit FX, delete `~/GPTK4/fx-helper-1.12.1-300s`, turn off Allow GPTK and SSH in
+FX's settings, and open FX normally.
+
+## How the closing fix works
+
+The linker builds forwarded x64 exports in ARM64X DLLs as a bare `jmp *__imp_x(%rip)`. Wine's x86_64
+builds put a harmless `lea 0(%rsp),%rsp` in front. Some games look at how these functions start, and a
+bare jump looks like a hook. In Proton 11.0-3 ARM64, `fix_thunks.py` adds the usual start to 2,254
+functions in 30 DLLs.
+
+If the last function in `.text` grows, the section's recorded size has to grow too. Otherwise the call
+crashes with a DEP access violation, because FEX won't run code past the recorded end.
+
+It works on copies inside FX's own D3DMetal tool. It doesn't change Forza's files, Valve's Proton or the
+installed FX app. The proper fix belongs in Wine's `winebuild`, so that this script isn't needed.
+
+## Risks
+
+- This changes Wine and FX's helper, not the game, but I can't promise how online services will treat it.
+- `make_helper.py` signs its copy with fewer protections than FX's original. Only use it for this.
+- Everything here is tied to the versions above.
+
+## Credits
+
+- [TimmyTurner51/fh6-wine-fex](https://github.com/TimmyTurner51/fh6-wine-fex) found the prologue problem
+  and wrote the `winebuild` patch that `fix_thunks.py` is ported from.
+- FX Steam Launcher, Wine, Proton and FEX.
+- Debugged and written with help from Claude Code.
+
+Not affiliated with Microsoft, Playground Games, Apple, Valve or FX.
+Licensed under LGPL-2.1-or-later. See [LICENSE](LICENSE).
