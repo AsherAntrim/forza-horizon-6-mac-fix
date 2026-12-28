@@ -1,0 +1,122 @@
+diff --git a/src/kosmickrisp/bridge/mtl_device.m b/src/kosmickrisp/bridge/mtl_device.m
+index 4ab4958..fceb22e 100644
+--- a/src/kosmickrisp/bridge/mtl_device.m
++++ b/src/kosmickrisp/bridge/mtl_device.m
+@@ -336,7 +336,12 @@
+    @autoreleasepool {
+       id<MTLDevice> dev = (id<MTLDevice>)device;
+       if (@available(macOS 26.4, *))
+-         return dev.supportsPlacementSparse;
++      {
++         /* Not declared by SDKs before 26.4 */
++         SEL sel = NSSelectorFromString(@"supportsPlacementSparse");
++         if ([dev respondsToSelector:sel])
++            return ((BOOL (*)(id, SEL))[(NSObject *)dev methodForSelector:sel])(dev, sel);
++      }
+       return false;
+    }
+ }
+diff --git a/src/kosmickrisp/bridge/mtl_encoder.h b/src/kosmickrisp/bridge/mtl_encoder.h
+index e8bd97f..ca11c93 100644
+--- a/src/kosmickrisp/bridge/mtl_encoder.h
++++ b/src/kosmickrisp/bridge/mtl_encoder.h
+@@ -18,6 +18,9 @@
+ void mtl_encoder_set_log(bool every_call, bool new_shapes_any_gpu);
+ 
+ void mtl_end_encoding(void *encoder);
++void mtl_barrier_after_stages_device(void *encoder,
++                                     enum mtl_stages after_stages,
++                                     enum mtl_stages before_queue_stages);
+ void mtl_barrier_after_stages(void *encoder, enum mtl_stages after_stages,
+                               enum mtl_stages before_queue_stages);
+ void mtl_barrier_after_encoder_stages(void *encoder,
+diff --git a/src/kosmickrisp/bridge/mtl_encoder.m b/src/kosmickrisp/bridge/mtl_encoder.m
+index ee5c9c7..bcb706e 100644
+--- a/src/kosmickrisp/bridge/mtl_encoder.m
++++ b/src/kosmickrisp/bridge/mtl_encoder.m
+@@ -241,6 +241,18 @@
+    }
+ }
+ 
++void
++mtl_barrier_after_stages_device(void *encoder, enum mtl_stages after_stages,
++                                enum mtl_stages before_queue_stages)
++{
++   @autoreleasepool {
++      id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
++      [enc barrierAfterStages:(MTLStages)after_stages
++            beforeQueueStages:(MTLStages)before_queue_stages
++            visibilityOptions:MTL4VisibilityOptionDevice];
++   }
++}
++
+ void
+ mtl_barrier_after_stages(void *encoder, enum mtl_stages after_stages,
+                          enum mtl_stages before_queue_stages)
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index c8ca8ad..eac770d 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -25,6 +25,7 @@
+ 
+ #include "util/u_atomic.h"
+ 
++#include "util/u_debug.h"
+ #include "vk_alloc.h"
+ #include "vk_common_entrypoints.h"
+ #include "vk_format.h"
+@@ -737,6 +738,8 @@ end_pre_gfx(struct kk_cmd_buffer *cmd)
+    }
+ }
+ 
++DEBUG_GET_ONCE_BOOL_OPTION(hb_alias_barriers, "HB_KK_ALIAS_BARRIERS", false)
++
+ static void
+ end_encoder(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
+ {
+@@ -756,8 +759,18 @@ end_encoder(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
+    }
+ 
+    kk_cmd_note_storage(cmd, "end-encoder", false);
+-   /* TODO_KOSMICKRISP This is probably overkill */
+-   mtl_barrier_after_stages(encoder, MTL_STAGE_ALL, MTL_STAGE_ALL);
++   /* Resource alias visibility flushes far more than device visibility. Only
++    * render encoders that wrote occlusion results need it (highball 0007). */
++   const bool is_render = encoder == cmd->metal.render;
++   if ((is_render && cmd->state.gfx.occlusion.used) ||
++       debug_get_option_hb_alias_barriers())
++      mtl_barrier_after_stages(encoder, MTL_STAGE_ALL, MTL_STAGE_ALL);
++   else
++      mtl_barrier_after_stages_device(encoder, MTL_STAGE_ALL, MTL_STAGE_ALL);
++   /* A query still active continues in the next render encoder */
++   if (is_render)
++      cmd->state.gfx.occlusion.used =
++         cmd->state.gfx.occlusion.mode != MTL_VISIBILITY_RESULT_MODE_DISABLED;
+    mtl_end_encoding(encoder);
+    mtl_release(encoder);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index f53ad91..4947276 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -183,6 +183,8 @@ struct kk_graphics_state {
+        * (hardware constraint).
+        */
+       uint32_t index;
++      /* An occlusion query began in the current render encoder */
++      bool used;
+       /* Chunk of the current occlusion query */
+       uint32_t chunk;
+       /* Chunk the render pass descriptor writes visibility results to */
+diff --git a/src/kosmickrisp/vulkan/kk_query_pool.c b/src/kosmickrisp/vulkan/kk_query_pool.c
+index 448e634..6af70a5 100644
+--- a/src/kosmickrisp/vulkan/kk_query_pool.c
++++ b/src/kosmickrisp/vulkan/kk_query_pool.c
+@@ -669,6 +669,7 @@ kk_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
+                                          : MTL_VISIBILITY_RESULT_MODE_BOOLEAN;
+       cmd->state.gfx.dirty |= KK_DIRTY_OCCLUSION;
+       uint32_t oq_index = kk_oq_index(pool, query);
++      cmd->state.gfx.occlusion.used = true;
+       cmd->state.gfx.occlusion.index = oq_index % KK_OQ_CHUNK_QUERIES;
+       cmd->state.gfx.occlusion.chunk = oq_index / KK_OQ_CHUNK_QUERIES;
+       return;

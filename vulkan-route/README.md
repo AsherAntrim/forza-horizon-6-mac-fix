@@ -16,7 +16,8 @@ Metal 4). Forza streams its world through tiled ("reserved") resources. Most of 
 I don't know why Forza still hung in the last case, and I couldn't reproduce that part outside the game.
 
 These are workarounds in the wrong place, chosen because replacing vkd3d-proton doesn't touch the installed FX app. The
-proper fixes belong in the driver. Highball has them:
+proper fixes belong in the driver. [driver/](driver/README.md) builds FX's driver with the last three of these, plus Highball's
+fix for the driver's memory use. Highball has them:
 [0001](https://github.com/gauthierpiarrette/highball-engine/blob/main/kosmickrisp-arm64/highball/0001-sparse-host-visible.patch),
 [0003](https://github.com/gauthierpiarrette/highball-engine/blob/main/kosmickrisp-arm64/highball/0003-compressed-texture-usage.patch),
 [0004](https://github.com/gauthierpiarrette/highball-engine/blob/main/kosmickrisp-arm64/highball/0004-sparse-writable-texture-order.patch),
@@ -29,7 +30,7 @@ Don't use the patch on other systems: it makes tiled resources worse where they 
   few minutes. An almost identical build did the same once. All 7 runs that had the texture fix but not the last one lost the device.
 - The patch here is that version with the logging removed. It builds, but **this exact version has not been run in the game**.
 - The graphics chip was often only about half busy, so I suspect processor speed and memory limit the frame rate.
-  FX wanted 23-27 GB on an 18 GB Mac.
+  FX wanted 23-27 GB on an 18 GB Mac. The [rebuilt driver](driver/README.md) brings that down to 21-23 GB.
 
 ## Building it
 
