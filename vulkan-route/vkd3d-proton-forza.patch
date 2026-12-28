@@ -1,0 +1,317 @@
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index 5cf4521..e993af1 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -21325,6 +21325,130 @@ static unsigned int vkd3d_get_tile_index_from_region(const struct d3d12_sparse_i
+     return tile_index < sparse->tile_count ? tile_index : VKD3D_INVALID_TILE_INDEX;
+ }
+ 
++/* If sparse buffers cannot bind the memory type of a CPU-visible heap, tiles are backed by a device-local mirror
++ * of the heap instead. It is refreshed from the heap at the start of every ExecuteCommandLists().
++ * The GPU never writes to UPLOAD heaps, so one direction is enough. */
++static bool d3d12_heap_get_sparse_mirror(struct d3d12_heap *heap, struct d3d12_resource *resource)
++{
++    struct d3d12_device *device = resource->device;
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    D3D12_HEAP_PROPERTIES heap_properties;
++    VkMemoryRequirements requirements;
++    D3D12_RESOURCE_DESC1 desc;
++    bool ret = false;
++    HRESULT hr;
++
++    if (!heap || !d3d12_resource_is_buffer(resource) || !heap->allocation.resource.vk_buffer ||
++            (heap->desc.Properties.Type != D3D12_HEAP_TYPE_UPLOAD &&
++            heap->desc.Properties.Type != D3D12_HEAP_TYPE_GPU_UPLOAD &&
++            heap->desc.Properties.Type != D3D12_HEAP_TYPE_CUSTOM))
++        return false;
++
++    VK_CALL(vkGetBufferMemoryRequirements(device->vk_device, resource->res.vk_buffer, &requirements));
++    if (requirements.memoryTypeBits & (1u << heap->allocation.device_allocation.vk_memory_type))
++        return false;
++
++    pthread_mutex_lock(&device->sparse_mirrors.lock);
++
++    if (heap->sparse_mirror_buffer)
++    {
++        ret = true;
++        goto out;
++    }
++
++    memset(&heap_properties, 0, sizeof(heap_properties));
++    heap_properties.Type = D3D12_HEAP_TYPE_DEFAULT;
++
++    memset(&desc, 0, sizeof(desc));
++    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
++    desc.Width = heap->desc.SizeInBytes;
++    desc.Height = 1;
++    desc.DepthOrArraySize = 1;
++    desc.MipLevels = 1;
++    desc.SampleDesc.Count = 1;
++    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++
++    if (!vkd3d_array_reserve((void **)&device->sparse_mirrors.heaps, &device->sparse_mirrors.heaps_size,
++            device->sparse_mirrors.heaps_count + 1, sizeof(*device->sparse_mirrors.heaps)))
++        goto out;
++
++    if (FAILED(hr = vkd3d_create_buffer(device, &heap_properties, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
++            &desc, "sparse-mirror", &heap->sparse_mirror_buffer)))
++    {
++        ERR("Failed to create sparse mirror buffer, hr #%x.\n", hr);
++        goto out;
++    }
++
++    if (FAILED(hr = vkd3d_allocate_internal_buffer_memory(device, heap->sparse_mirror_buffer,
++            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &heap->sparse_mirror_memory)) ||
++            !(requirements.memoryTypeBits & (1u << heap->sparse_mirror_memory.vk_memory_type)))
++    {
++        ERR("Failed to allocate sparse mirror memory, hr #%x, type %u.\n", hr, heap->sparse_mirror_memory.vk_memory_type);
++        if (SUCCEEDED(hr))
++            vkd3d_free_device_memory(device, &heap->sparse_mirror_memory);
++        VK_CALL(vkDestroyBuffer(device->vk_device, heap->sparse_mirror_buffer, NULL));
++        heap->sparse_mirror_buffer = VK_NULL_HANDLE;
++        goto out;
++    }
++
++    /* Submissions refer to the heap from now on, keep it alive. */
++    d3d12_heap_incref(heap);
++    device->sparse_mirrors.heaps[device->sparse_mirrors.heaps_count++] = heap;
++    FIXME("Mirroring CPU-visible heap #%zu (%"PRIu64" KiB) for reserved buffers.\n",
++            device->sparse_mirrors.heaps_count, heap->desc.SizeInBytes >> 10);
++    ret = true;
++
++out:
++    pthread_mutex_unlock(&device->sparse_mirrors.lock);
++    return ret;
++}
++
++static void d3d12_device_update_sparse_mirrors(struct d3d12_device *device, VkCommandBuffer vk_cmd_buffer)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    VkMemoryBarrier2 vk_barrier;
++    VkDependencyInfo dep_info;
++    VkBufferCopy2 region;
++    VkCopyBufferInfo2 copy;
++    size_t i;
++
++    memset(&vk_barrier, 0, sizeof(vk_barrier));
++    vk_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
++    vk_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
++    vk_barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++    vk_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
++    vk_barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++
++    memset(&dep_info, 0, sizeof(dep_info));
++    dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
++    dep_info.memoryBarrierCount = 1;
++    dep_info.pMemoryBarriers = &vk_barrier;
++    VK_CALL(vkCmdPipelineBarrier2(vk_cmd_buffer, &dep_info));
++
++    memset(&region, 0, sizeof(region));
++    region.sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2;
++    memset(&copy, 0, sizeof(copy));
++    copy.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2;
++    copy.regionCount = 1;
++    copy.pRegions = &region;
++
++    pthread_mutex_lock(&device->sparse_mirrors.lock);
++    for (i = 0; i < device->sparse_mirrors.heaps_count; i++)
++    {
++        const struct d3d12_heap *heap = device->sparse_mirrors.heaps[i];
++        copy.srcBuffer = heap->allocation.resource.vk_buffer;
++        copy.dstBuffer = heap->sparse_mirror_buffer;
++        region.srcOffset = heap->allocation.offset + heap->allocation.realignment_offset;
++        region.size = heap->desc.SizeInBytes;
++        VK_CALL(vkCmdCopyBuffer2(vk_cmd_buffer, &copy));
++    }
++    pthread_mutex_unlock(&device->sparse_mirrors.lock);
++
++    vk_barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++    vk_barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
++    VK_CALL(vkCmdPipelineBarrier2(vk_cmd_buffer, &dep_info));
++}
++
+ static void STDMETHODCALLTYPE d3d12_command_queue_UpdateTileMappings(ID3D12CommandQueue *iface,
+         ID3D12Resource *resource, UINT region_count, const D3D12_TILED_RESOURCE_COORDINATE *region_coords,
+         const D3D12_TILE_REGION_SIZE *region_sizes, ID3D12Heap *heap, UINT range_count,
+@@ -21346,6 +21470,7 @@ static void STDMETHODCALLTYPE d3d12_command_queue_UpdateTileMappings(ID3D12Comma
+     size_t bind_infos_size = 0;
+     VkDeviceSize heap_offset;
+     uint32_t *bound_tiles;
++    bool use_mirror;
+     unsigned int i;
+ 
+     TRACE("iface %p, resource %p, region_count %u, region_coords %p, "
+@@ -21392,6 +21517,8 @@ static void STDMETHODCALLTYPE d3d12_command_queue_UpdateTileMappings(ID3D12Comma
+         region_size.Depth = 0;
+     }
+ 
++    use_mirror = d3d12_heap_get_sparse_mirror(memory_heap, res);
++
+     range_flag = D3D12_TILE_RANGE_FLAG_NONE;
+     range_size = ~0u;
+     range_offset = 0;
+@@ -21481,8 +21608,16 @@ static void STDMETHODCALLTYPE d3d12_command_queue_UpdateTileMappings(ID3D12Comma
+                         goto fail;
+                     }
+ 
+-                    bind->vk_memory = memory_heap->allocation.device_allocation.vk_memory;
+-                    bind->vk_offset = memory_heap->allocation.offset + memory_heap->allocation.realignment_offset + heap_offset;
++                    if (use_mirror)
++                    {
++                        bind->vk_memory = memory_heap->sparse_mirror_memory.vk_memory;
++                        bind->vk_offset = heap_offset;
++                    }
++                    else
++                    {
++                        bind->vk_memory = memory_heap->allocation.device_allocation.vk_memory;
++                        bind->vk_offset = memory_heap->allocation.offset + memory_heap->allocation.realignment_offset + heap_offset;
++                    }
+                 }
+             }
+             else
+@@ -23010,6 +23145,7 @@ static void d3d12_command_queue_transition_pool_build(struct d3d12_command_queue
+     uint32_t need_transition;
+     VkCommandBuffer cmd;
+     bool qa_checks;
++    bool mirrors;
+     size_t i;
+ 
+     pool->barriers_count = 0;
+@@ -23018,7 +23154,9 @@ static void d3d12_command_queue_transition_pool_build(struct d3d12_command_queue
+     qa_checks = (vkd3d_config_flags & (VKD3D_CONFIG_FLAG_INSTRUCTION_QA_CHECKS |
+             VKD3D_CONFIG_FLAG_DESCRIPTOR_QA_CHECKS)) != 0;
+ 
+-    if (!qa_checks && !count)
++    mirrors = device->sparse_mirrors.heaps_count != 0;
++
++    if (!qa_checks && !count && !mirrors)
+     {
+         *vk_cmd_buffer = VK_NULL_HANDLE;
+         return;
+@@ -23051,7 +23189,7 @@ static void d3d12_command_queue_transition_pool_build(struct d3d12_command_queue
+         }
+     }
+ 
+-    if (!qa_checks && !pool->barriers_count && !pool->query_heaps_count)
++    if (!qa_checks && !pool->barriers_count && !pool->query_heaps_count && !mirrors)
+     {
+         *vk_cmd_buffer = VK_NULL_HANDLE;
+         return;
+@@ -23098,6 +23236,10 @@ static void d3d12_command_queue_transition_pool_build(struct d3d12_command_queue
+ 
+     for (i = 0; i < pool->query_heaps_count; i++)
+         d3d12_command_queue_init_query_heap(device, cmd, pool->query_heaps[i]);
++
++    if (mirrors)
++        d3d12_device_update_sparse_mirrors(device, cmd);
++
+     VK_CALL(vkEndCommandBuffer(cmd));
+ 
+     *vk_cmd_buffer = cmd;
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 6c713c9..8e59c25 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -3748,6 +3748,11 @@ static void d3d12_device_init_workarounds(struct d3d12_device *device)
+     /* Have a local copy of this since we may need to apply per-device workarounds in shader compiler. */
+     device->workarounds.quirks = vkd3d_shader_quirk_info_template;
+ 
++    /* Without primitive fragment shading rate, SV_ShadingRate cannot be expressed and such pipelines
++     * fail to compile (KosmicKrisp, MoltenVK). Drop it, as with faked VRS tier 1 below. */
++    if (!device->device_info.fragment_shading_rate_features.primitiveFragmentShadingRate)
++        device->workarounds.quirks.global_quirks |= VKD3D_SHADER_QUIRK_IGNORE_PRIMITIVE_SHADING_RATE;
++
+     /* If we're faking VRS tier 1, we need to just nop out everything about primitive shading rate. */
+     if (vkd3d_application_feature_override == VKD3D_APPLICATION_FEATURE_RDNA1_COMPATIBILITY &&
+         device->device_info.properties2.properties.vendorID == VKD3D_VENDOR_ID_AMD &&
+@@ -10461,6 +10466,8 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
+ 
+     device->vk_device = VK_NULL_HANDLE;
+ 
++    pthread_mutex_init(&device->sparse_mirrors.lock, NULL);
++
+     if ((rc = pthread_mutex_init(&device->mutex, NULL)))
+     {
+         ERR("Failed to initialize mutex, error %d.\n", rc);
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+index bea67e7..7998305 100644
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -964,6 +964,13 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
+                 : VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+     }
+ 
++    /* KosmicKrisp maps TRANSFER_DST to MTLTextureUsageShaderWrite. Metal loses copies into placement sparse
++     * textures which combine a BC format with that usage, so all mips read back garbage. Its copies do not need
++     * the usage flag. Drop it for every reserved texture and not just BC: tile mapping updates which alternate
++     * between textures with and without ShaderWrite time out the Metal queue. */
++    if (sparse_resource && !(image_info->usage & VK_IMAGE_USAGE_STORAGE_BIT))
++        image_info->usage &= ~VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++
+     if (vkd3d_resource_can_be_vrs(device, heap_properties, desc))
+         image_info->usage |= VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+ 
+@@ -4697,6 +4704,31 @@ HRESULT d3d12_resource_create_reserved(struct d3d12_device *device,
+             return d3d12_resource_create_reserved_fallback(device, desc, initial_state,
+                     optimized_clear_value, num_castable_formats, castable_formats, resource);
+         }
++
++        /* UAVs need ShaderWrite and must not be mixed with other reserved textures, see vkd3d_get_image_create_info(). */
++        if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
++        {
++            WARN("Falling back to a committed resource for a reserved UAV texture (%ux%u, format %u).\n",
++                    (unsigned int)desc->Width, desc->Height, desc->Format);
++            return d3d12_resource_create_reserved_fallback(device, desc, initial_state,
++                    optimized_clear_value, num_castable_formats, castable_formats, resource);
++        }
++
++        /* Mapping small uncompressed textures between block-compressed ones also timed out the Metal queue in
++         * Forza Horizon 6 (R32_UINT, R8G8_UINT). Its only larger one stays reserved. */
++        if (!vkd3d_format_is_compressed(format)
++                && desc->Width * desc->Height * desc->DepthOrArraySize <= 16 * 1024 * 1024)
++        {
++            return d3d12_resource_create_reserved_fallback(device, desc, initial_state,
++                    optimized_clear_value, num_castable_formats, castable_formats, resource);
++        }
++
++        /* Metal loses mips 1 and 2 of 4x4 BC placement sparse textures. A single block never needs tiling. */
++        if (vkd3d_format_is_compressed(format) && desc->Width <= 4 && desc->Height <= 4 && desc->MipLevels != 1)
++        {
++            return d3d12_resource_create_reserved_fallback(device, desc, initial_state,
++                    optimized_clear_value, num_castable_formats, castable_formats, resource);
++        }
+     }
+ 
+     if (FAILED(hr = d3d12_resource_create(device, VKD3D_RESOURCE_RESERVED, desc,
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 9f04ef6..bfe7db0 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -996,6 +996,10 @@ struct d3d12_heap
+     D3D12_HEAP_DESC desc;
+     struct vkd3d_memory_allocation allocation;
+ 
++    /* Device-local mirror, see d3d12_heap_get_sparse_mirror(). */
++    struct vkd3d_device_memory_allocation sparse_mirror_memory;
++    VkBuffer sparse_mirror_buffer;
++
+     priority_info priority;
+ 
+ #ifdef VKD3D_ENABLE_BREADCRUMBS
+@@ -5495,6 +5499,16 @@ struct d3d12_device
+     struct d3d12_caps d3d12_caps;
+ 
+     struct vkd3d_memory_transfer_queue memory_transfers;
++
++    /* CPU-visible heaps bound to reserved buffers on implementations where
++     * sparse buffers cannot bind host-visible memory. */
++    struct
++    {
++        pthread_mutex_t lock;
++        struct d3d12_heap **heaps;
++        size_t heaps_size;
++        size_t heaps_count;
++    } sparse_mirrors;
+     struct vkd3d_memory_allocator memory_allocator;
+     struct vkd3d_null_rtas_allocation null_rtas_allocation;
+ 
